@@ -1,6 +1,7 @@
 import asyncio, json, os, time, uuid
 from pathlib import Path
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, WebSocket, Request
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from google import genai
 from google.genai import types
@@ -16,12 +17,19 @@ If create_draft returns needs_approval=true, call request_approval, tell the use
 (you will get a [system] message when the owner decides; you may also call get_approval_status). If REJECTED, tell the user and stop.
 Call commit_transaction ONLY after the user said yes (user_confirmed=true), then confirm by voice. 'Undo last' -> undo_last.
 If audio is unclear or a name/quantity is uncertain, ask 'dobara boliye'. If two customers match, ask which one. Never guess.
-When calling tools always write item and customer names in Roman letters (chini, namak, atta, dal, tel, Ramesh), even if the user speaks Hindi, Marathi or Tamil. Never invent a draft id: use only ids returned by tools."""
-CFG = types.LiveConnectConfig(response_modalities=["AUDIO"], system_instruction=PROMPT, tools=[types.Tool(function_declarations=tools.DECLS)],
-                              input_audio_transcription=types.AudioTranscriptionConfig(), output_audio_transcription=types.AudioTranscriptionConfig())
+If find_customer returns no match, say that this customer has no account yet and ask the owner to tap 'Create account' on screen; never guess another customer or create one yourself. After a [system] message that a new customer was created, call find_customer again and continue the order.
+If the user says a customer paid money back ('Meenakshi ne 200 diye'), find the customer, read back name and amount, and after a yes call record_payment. If asked how much a customer owes, call get_credit_status and answer in one sentence. If two customers share a first name (two Prakash), ask which one by surname.\nWhen calling tools always write item and customer names in Roman letters, even if the user speaks Hindi, Marathi or Tamil. Never invent a draft id: use only ids returned by tools."""
+
+def make_cfg():
+    """Built per session so the prompt lists the shop's current items and customers (helps with names and new accounts)."""
+    s = store.snapshot(); hint = f"\nItems in stock: {', '.join(i['item'] for i in s['inventory'])}. Known customers: {', '.join(c['name'] for c in s['customers'])}."
+    return types.LiveConnectConfig(response_modalities=["AUDIO"], system_instruction=PROMPT + hint, tools=[types.Tool(function_declarations=tools.DECLS)],
+                                   input_audio_transcription=types.AudioTranscriptionConfig(), output_audio_transcription=types.AudioTranscriptionConfig())
+store.init(); CFG = make_cfg()  # CFG kept for eval/run_eval.py
 _vertex = os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("1", "true")
 client = genai.Client() if _vertex else genai.Client(http_options={"api_version": "v1beta"})
-app = FastAPI(); subs: dict = {}; store.init()
+MAX_SESSIONS = int(os.getenv("MAX_SESSIONS", "6")); MAX_SECONDS = int(os.getenv("MAX_SESSION_SECONDS", "240"))  # protects the Cloud credits on a public link
+app = FastAPI(); subs: dict = {}
 
 async def on_decision(did, ok):
     v = store.decide(did, ok)
@@ -47,6 +55,28 @@ async def resend(did: str, sid: str = ""):
 @app.post("/api/reset")  # puts the demo data back so every reviewer starts clean
 def reset(): store.reset(); return {"ok": True}
 
+# ---- shop management endpoints used by the Khata tab ----
+async def _manage(req: Request, fn):
+    try: b = await req.json()
+    except Exception: b = {}
+    r = fn(b)
+    return JSONResponse(r, status_code=400 if "error" in r else 200)
+
+@app.post("/api/customers")
+async def new_customer(req: Request): return await _manage(req, lambda b: store.add_customer(b.get("name", ""), b.get("phone", ""), b.get("limit", 500)))
+@app.post("/api/items")
+async def new_item(req: Request): return await _manage(req, lambda b: store.add_item(b.get("item", ""), b.get("unit", ""), b.get("price"), b.get("stock")))
+@app.post("/api/restock")
+async def restock(req: Request): return await _manage(req, lambda b: store.restock(b.get("item", ""), b.get("qty")))
+@app.post("/api/payments")
+async def payment(req: Request): return await _manage(req, lambda b: store.receive_payment(b.get("customer_id", ""), b.get("amount")))
+
+@app.post("/api/latency")
+async def latency(req: Request): return await _manage(req, lambda b: store.add_latency(b.get("ms")))
+
+@app.get("/api/proof")
+def proof(): return store.proof()
+
 @app.get("/api/state")
 def state(sid: str = ""): return {**store.snapshot(), "telegram": bool(telegram.TOKEN), "bot": telegram.BOT, "linked": sid in telegram.links, "model": MODEL}
 
@@ -55,23 +85,28 @@ def health(): return {"ok": True, "model": MODEL}
 
 @app.websocket("/ws")
 async def ws(sock: WebSocket):
-    sid = sock.query_params.get("sid") or uuid.uuid4().hex[:6]; await sock.accept(); q = asyncio.Queue(); subs[sid] = q; t0 = time.time()
+    sid = sock.query_params.get("sid") or uuid.uuid4().hex[:6]; busy = sid not in subs and len(subs) >= MAX_SESSIONS; await sock.accept(); q = asyncio.Queue(); t0 = time.time()
     J = lambda o: sock.send_text(json.dumps(o))
     ev = lambda kind, label: J({"type": "event", "t": round(time.time() - t0, 1), "kind": kind, "label": label})
     async def push_draft(v):
         if v and "id" in v: await J({"type": "draft", "draft": v})
+    if busy: await ev("warn", "The demo is busy right now. Try again in a minute."); await sock.close(); return
+    subs[sid] = q
     try:
-        async with client.aio.live.connect(model=MODEL, config=CFG) as s:
+        async with client.aio.live.connect(model=MODEL, config=make_cfg()) as s:
             await ev("auto", "Live session open")
             async def up():
                 while True:
                     m = await sock.receive()
                     if m["type"] == "websocket.disconnect": return
-                    if m.get("bytes"): await s.send_realtime_input(audio=types.Blob(data=m["bytes"], mime_type="audio/pcm;rate=16000"))
-                    elif m.get("text") and json.loads(m["text"]).get("type") == "summary":
+                    if m.get("bytes"): await s.send_realtime_input(audio=types.Blob(data=m["bytes"], mime_type="audio/pcm;rate=16000")); continue
+                    t = json.loads(m["text"]) if m.get("text") else {}
+                    if t.get("type") == "summary":
                         await ev("auto", "day_summary: sales, udhaar due, restock")
-                        await s.send_realtime_input(text="[system] End-of-day data: " + json.dumps(store.day_summary(), ensure_ascii=False) + ". Speak a short 3-sentence summary to the owner in Hinglish: udhaar given today, who owes most, what to restock.")
-                    elif m.get("text") and json.loads(m["text"]).get("type") == "undo":
+                        await s.send_realtime_input(text="[system] End-of-day data: " + json.dumps(store.day_summary(), ensure_ascii=False) + ". Speak a short 3-sentence summary to the owner in Hinglish: udhaar given today, payments received, who owes most, what to restock.")
+                    elif t.get("type") == "note" and str(t.get("text", "")).startswith("[system] New customer"):
+                        await ev("auto", "New customer account created"); await s.send_realtime_input(text=str(t["text"])[:200])
+                    elif t.get("type") == "undo":
                         v = await tools.run("undo_last", {}); await ev("warn" if "error" in v else "auto", "undo_last: " + v.get("error", "reversed ledger + stock")); await push_draft(v)
                         if "error" not in v: await s.send_realtime_input(text="[system] The user pressed Undo; last transaction was reversed. Confirm in one short sentence.")
             async def down():
@@ -100,7 +135,8 @@ async def ws(sock: WebSocket):
                     await ev("human", f"HUMAN: owner {'approved' if ok else 'rejected'} {v['id']}"); await push_draft(v)
                     await s.send_realtime_input(text=f"[system] Owner {'APPROVED' if ok else 'REJECTED'} draft {v['id']}. " + ("Tell the user and commit." if ok else "Tell the user; stop."))
             tasks = [asyncio.create_task(f()) for f in (up, down, fwd)]
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED, timeout=MAX_SECONDS)
+            if not done: await ev("warn", "Session limit reached to protect the demo budget. Tap Mic to start again.")
             for t in tasks: t.cancel()
     except Exception as e:
         try: await ev("warn", f"Session error: {str(e)[:120]}")

@@ -12,11 +12,12 @@ ITEMS = S("ARRAY", items=S("OBJECT", properties={"item": S(STR), "qty": S(NUM)},
 DECLS = [
     fn("find_customer", "Fuzzy-match a spoken customer name. Returns all matches; ask the user if more than one.", {"name": S(STR)}, ["name"]),
     fn("check_stock", "Check stock for an item and quantity.", {"item": S(STR), "qty": S(NUM)}, ["item", "qty"]),
-    fn("get_credit_status", "Get due and credit limit for a customer id.", {"customer_id": S(STR)}, ["customer_id"]),
+    fn("get_credit_status", "Get due and credit limit for a customer id. Also use it to answer 'how much does X owe'.", {"customer_id": S(STR)}, ["customer_id"]),
     fn("create_draft", "Create (or replace, for a spoken correction) the DRAFT bill. Never writes the ledger.", {"customer_id": S(STR), "items": ITEMS}, ["customer_id", "items"]),
     fn("request_approval", "Send the draft to the owner on Telegram when needs_approval is true.", {"draft_id": S(STR), "why": S(STR)}, ["draft_id", "why"]),
     fn("get_approval_status", "Check the state of a draft (PENDING_APPROVAL, APPROVED, REJECTED...).", {"draft_id": S(STR)}, ["draft_id"]),
     fn("commit_transaction", "Commit ledger + stock + receipt. Only after the user said yes to the read-back.", {"draft_id": S(STR), "user_confirmed": S("BOOLEAN")}, ["draft_id", "user_confirmed"]),
+    fn("record_payment", "Record money a customer paid back against their udhaar. Read the amount and name back first; call only after the user said yes.", {"customer_id": S(STR), "amount": S(NUM), "user_confirmed": S("BOOLEAN")}, ["customer_id", "amount", "user_confirmed"]),
     fn("undo_last", "Reverse the last committed transaction (ledger and stock)."),
 ]
 
@@ -45,6 +46,12 @@ async def run(name, a, sid=None):
         v = store.commit(a["draft_id"], bool(a.get("user_confirmed")))
         if "receipt" in v: await telegram.send("Receipt: " + v["receipt"])
         return v
+    if name == "record_payment":
+        if not a.get("user_confirmed"): return {"error": "user has not said yes after the read-back"}
+        r = store.receive_payment(a["customer_id"], a["amount"])
+        if "error" in r: return r
+        c = store.credit_status(a["customer_id"]); await telegram.send(f"Payment received: {c['name']} paid Rs {float(a['amount']):g}. Due now Rs {c['due']:g}")
+        return {**r, "name": c["name"], "due_now": c["due"]}
     if name == "undo_last":
         v = store.undo_last()
         if "id" in v: await telegram.send(f"Undone: draft {v['id']} for {v['customer']['name']}, Rs {v['total']:g} reversed")
